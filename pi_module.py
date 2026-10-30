@@ -17,10 +17,10 @@ AUTO_UPDATE = True
 UPDATE_TIME = 5
 SUMMARY_K = 5
 
-LAYA = Laya()
-SVLM = VLM(verbose=VERBOSE)
-MESH = Mesh(mock=MOCK)
-YOLO = YoloDetector()
+LAYA = Laya() #for parsing text input commands over lora
+SVLM = VLM(verbose=VERBOSE) #for describing images (maybe unnecessary)
+MESH = Mesh(mock=MOCK) #for lora connectivity
+YOLO = YoloDetector() #image detector on the pi hailo8 accelerator (mocked on cpu here)
 
 if MOCK:
     from webcam import WebcamSource
