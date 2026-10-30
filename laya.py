@@ -5,9 +5,38 @@ from pathlib import Path
 import numpy as np
 import onnxruntime as ort
 from tokenizers import Tokenizer
+import re
 
 # resolves relative to this file, so it works from any working directory
 DEFAULT_DIR = Path(__file__).resolve().parent / "models" / "laya-onnx"
+
+COMMANDS = {
+    "status":         "report your current status, speed, direction, and task",
+    "return to base": "return home to the starting point",
+    "halt":           "stop and wait where you are",
+    "resume":         "resume the original trajectory",
+    "update":         "replace the path with the provided waypoints",
+    "deviate":        "move off the path in the given direction",
+    "describe":       "describe what you see",
+    "self destruct":  "self destruct",
+    "shut down":      "shut down",
+    "none":           "unrelated or unclear message",      # catch-all, so noise has somewhere to land
+}
+DIRECTIONS = ("north", "east", "south", "west")
+
+SHORTCUTS = {"halt": "halt", "stop": "halt", "rtb": "return to base",
+             "resume": "resume", "status": "status"}
+
+FOLLOWUPS = {
+    "deviate": [
+        {"param": "direction", "options": DIRECTIONS,
+         "question": "Which direction does the operator mean?", "min_conf": 0.5},
+        {"param": "distance_m", "regex": r"(\d+(?:\.\d+)?)\s*(?:m|meters?|metres?)\b",
+         "cast": float, "required": False},
+    ],
+    "update": {"param": "waypoints", "regex": r"(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)",
+               "cast": lambda m: (float(m[0]), float(m[1])), "many": True},
+}
 
 
 class Laya:
@@ -34,9 +63,21 @@ class Laya:
         by_size = self.config["temperature_by_options"]
         return by_size.get(f"choice:{size}", self.config["temperature"][0])
 
-    def choose(self, text, options, question="Which option fits best?", min_conf=0.0):
+    def choose(self, text, options, question="Which option fits best?", min_conf=0.0,
+            shortcuts=None, followups=None, null_label="none"):
         """options: {label: description} (a plain list also works).
-        Returns (choice, probability, all_probabilities); choice is None below min_conf."""
+        shortcuts: {exact lowercase message: label}, answered without the model (for safety words).
+        followups: {label: spec or [specs]}, extra parameters to extract when that label wins.
+            spec = {"param", "options", "question", "min_conf", "required"}      -> a second choose() call
+            spec = {"param", "regex", "cast", "many", "required"}                -> regex extraction
+        Returns (choice, probability, all_probabilities, params).
+        choice is None if confidence is below min_conf, if null_label won, or if a required
+        parameter is missing (params["reason"] says which)."""
+        low = text.strip().lower()
+        if shortcuts and low in shortcuts:
+            label = shortcuts[low]
+            return label, 1.0, {label: 1.0}, {}
+
         if not isinstance(options, dict):
             options = {o: o for o in options}
         labels = list(options)
@@ -70,7 +111,38 @@ class Laya:
         p /= p.sum()
         probs = dict(zip(labels, map(float, p)))
         best = labels[int(p.argmax())]
-        return (best if probs[best] >= min_conf else None), probs[best], probs
+
+        if probs[best] < min_conf or best == null_label:
+            return None, probs[best], probs, {"reason": "unclear"}
+
+        # ---- parameters for the winning label ----
+        params = {}
+        specs = (followups or {}).get(best, [])
+        if isinstance(specs, dict):
+            specs = [specs]
+        for spec in specs:
+            name = spec["param"]
+            if "options" in spec:                                # a second, smaller question
+                val, _, _, _ = self.choose(text, spec["options"],
+                                        spec.get("question", "Which one does the operator mean?"),
+                                        spec.get("min_conf", 0.5))
+            else:                                                # regex on the raw message
+                cast = spec.get("cast", lambda v: v)
+                vals = [cast(f) for f in re.findall(spec["regex"], low)]
+                val = (vals if spec.get("many") else vals[0]) if vals else None
+            if val is None:
+                if spec.get("required", True):
+                    return None, probs[best], probs, {"reason": f"no {name}"}
+                continue
+            params[name] = val
+
+        return best, probs[best], probs, params
+
+    def decode(self, text):
+        cmd, p, probs, params = self.choose(
+            text, COMMANDS, question="What does the operator want the robot to do?", min_conf=0.6,
+            shortcuts=SHORTCUTS, followups=FOLLOWUPS)
+        return cmd, params
 
 
 if __name__ == "__main__":

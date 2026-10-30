@@ -14,7 +14,7 @@ YOLO_CONF = 0.5
 JOBS_CAP = 1
 VERBOSE = False
 AUTO_UPDATE = True
-UPDATE_TIME = 5
+UPDATE_TIME = 45
 SUMMARY_K = 5
 
 LAYA = Laya() #for parsing text input commands over lora
@@ -34,6 +34,7 @@ JOBS = queue.Queue()
 OUTBOX = queue.Queue()
 SEQ = itertools.count()
 STOP = threading.Event()
+MESH.start_console()
 
 def VLM_worker():
     while not STOP.is_set():
@@ -67,6 +68,7 @@ def sender():
 def main():
     last_trigger, last_beat = {}, 0.0
     last_update, last_n = time.monotonic(), 0
+    last_frame = None
     while not STOP.is_set():
         # print(f"[jobs] waiting={JOBS.qsize()} outbox={OUTBOX.qsize()}")
         t0 = time.monotonic()
@@ -93,14 +95,22 @@ def main():
                 prompt = f'{" ".join(labels)}'
                 JOBS.put(("observe", frame, prompt, None))
 
-        #LAYA
         while (msg := MESH.recv(timeout=0)):
             sender_id, text = msg
-            cmd = LAYA.decode(text)
-            if cmd == "status":
+            cmd, params = LAYA.decode(text)
+
+            if cmd is None:
+                OUTBOX.put((sender_id, f"unclear ({params['reason']})"))
+            elif cmd == "status":
                 OUTBOX.put((sender_id, "OK, running"))
-            elif cmd == "look":
-                JOBS.put((0, next(SEQ), ("describe", frame, None)))
+            elif cmd == "describe":
+                if frame is not None:
+                    JOBS.put(("look", frame, "Describe this image in one short sentence.", sender_id))
+                else:
+                    OUTBOX.put((sender_id, "no camera frame yet"))
+            else:                                    # halt, resume, return to base, deviate, update
+                OUTBOX.put((sender_id, f"OK: {cmd} {params or ''}".strip()))
+                send_to_jetson(cmd, params)
 
         #MESH HEARTBEAT
         if t0 - last_beat > 45:
