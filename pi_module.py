@@ -26,8 +26,8 @@ if MOCK:
     from webcam import WebcamSource
     IMG_SOURCE = WebcamSource()
 else:
-    from pi_jetson_source import FrameSource
-    IMG_SOURCE = FrameSource(JETSON_URL)
+    from pi_jetson_interface import JetsonLink
+    IMG_SOURCE = JetsonLink(JETSON_URL)
 
 VLM_BUSY = threading.Lock()
 JOBS = queue.Queue()
