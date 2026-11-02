@@ -26,20 +26,6 @@ MAX_FAILS = 3
 DIRS = {'north': (1.0, 0.0), 'west': (0.0, 1.0),
         'south': (-1.0, 0.0), 'east': (0.0, -1.0)}
 
-def boundary_goal(self, text):
-    """Waypoint on the costmap boundary for e.g. 'north' or 'northeast'."""
-    dirs = set(re.findall(r'north|south|east|west', str(text).lower()))
-    if not dirs or {'north', 'south'} <= dirs or {'east', 'west'} <= dirs:
-        raise ValueError(f'bad direction {text!r}')
-    x, y, _ = self.pose
-    for d in dirs:
-        dx, dy = DIRS[d]
-        if dx:
-            x = BOUND * dx
-        if dy:
-            y = BOUND * dy
-    return (x, y)
-
 
 def make_pose(nav, x, y, yaw=0.0):
     p = PoseStamped()
@@ -211,6 +197,20 @@ class Commander:
                 f'explore={self.explore_dir if self.state == "exploring" else None} '
                 f'last={self.last_result!r}')
 
+    def boundary_goal(self, text):
+        """Waypoint on the costmap boundary for e.g. 'north' or 'northeast'."""
+        dirs = set(re.findall(r'north|south|east|west', str(text).lower()))
+        if not dirs or {'north', 'south'} <= dirs or {'east', 'west'} <= dirs:
+            raise ValueError(f'bad direction {text!r}')
+        x, y, _ = self.pose
+        for d in dirs:
+            dx, dy = DIRS[d]
+            if dx:
+                x = BOUND * dx
+            if dy:
+                y = BOUND * dy
+        return (x, y)
+
     def handle_message(self, msg):
         cmd = str(msg.get('cmd', '')).lower()
         params = msg.get('params') or {}
@@ -266,12 +266,18 @@ class Commander:
                     self.cancel()
         except KeyboardInterrupt:
             pass
+        except Exception:
+            if rclpy.ok():          # a real error, not a shutdown race
+                raise
         finally:
             try:
                 self.cancel()
             except Exception:
                 pass
-            self.nav.destroy_node()
+            try:
+                self.nav.destroy_node()
+            except Exception:
+                pass
             rclpy.try_shutdown()
 
 

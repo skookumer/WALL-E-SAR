@@ -5,12 +5,12 @@ from launch.conditions import IfCondition
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration
 
-WS = os.environ.get('ISAAC_ROS_WS', '/workspaces/isaac_ros-dev')
+WS = os.path.dirname(os.path.realpath(__file__))
 
 
 def inc(name, condition=None):
     return IncludeLaunchDescription(
-        PythonLaunchDescriptionSource(os.path.join(WS, 'launch', name)),
+        PythonLaunchDescriptionSource(os.path.join(WS, name)),
         condition=condition)
 
 

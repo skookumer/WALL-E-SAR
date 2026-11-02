@@ -35,6 +35,7 @@ def generate_launch_description():
             'base_frame': 'camera_link',
             'odom_frame': 'odom',
             'image_qos': 'SENSOR_DATA',
+            'image_jitter_threshold_ms': 120.0,
         }],
         remappings=[
             ('visual_slam/image_0', '/camera/left_ir/image_raw'),
