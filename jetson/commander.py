@@ -5,6 +5,7 @@ import struct
 import time
 import zmq
 import rclpy
+import re
 from rclpy.qos import qos_profile_sensor_data
 from geometry_msgs.msg import PoseStamped
 from nav_msgs.msg import Odometry
@@ -24,6 +25,20 @@ MAX_FAILS = 3
 # map frame: +x north, +y west
 DIRS = {'north': (1.0, 0.0), 'west': (0.0, 1.0),
         'south': (-1.0, 0.0), 'east': (0.0, -1.0)}
+
+def boundary_goal(self, text):
+    """Waypoint on the costmap boundary for e.g. 'north' or 'north east'."""
+    dirs = set(re.findall(r'north|south|east|west', str(text).lower()))
+    if not dirs or {'north', 'south'} <= dirs or {'east', 'west'} <= dirs:
+        raise ValueError(f'bad direction {text!r}')
+    x, y, _ = self.pose
+    for d in dirs:
+        dx, dy = DIRS[d]
+        if dx:
+            x = BOUND * dx
+        if dy:
+            y = BOUND * dy
+    return (x, y)
 
 
 def make_pose(nav, x, y, yaw=0.0):
@@ -203,20 +218,11 @@ class Commander:
             if cmd == 'go':
                 return self.start_waypoints(
                     [(float(p[0]), float(p[1])) for p in params['waypoints']])
-            if cmd == 'add':
-                return self.add_waypoint((float(params['x']), float(params['y'])))
             if cmd == 'explore':
-                d = str(params['direction']).lower()
-                if d not in DIRS:
-                    return 'error: direction must be north, south, east or west'
-                if not self.check_nav2():
-                    return 'error: Nav2 not ready'
-                self.cancel()
-                self.explore_dir = d
-                self.fails = 0
-                self.state = 'exploring'
-                self.explore_step()
-                return f'exploring {d}' if self.state == 'exploring' else self.last_result
+                if self.pose is None:
+                    return 'error: no pose yet'
+                goal = self.boundary_goal(params.get('direction', params.get('dir')))
+                return self.start_waypoints([goal])
             if cmd == 'stop':
                 self.cancel()
                 return 'stopped'

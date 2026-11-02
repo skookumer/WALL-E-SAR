@@ -2,13 +2,14 @@ from cpp_vlm import VLM
 from mesh import Mesh
 from laya import Laya
 from detector import YoloDetector
+from pi_jetson_interface import JetsonLink
 
 import onnxruntime as ort
 import itertools, queue, threading, time, os
 from datetime import datetime
 
 MOCK = True
-JETSON_URL = "tcp://192.168.1.50:5555"
+JETSON_URL = "192.168.1.18"
 REFRESH_HZ = 30
 YOLO_CONF = 0.5
 JOBS_CAP = 1
@@ -21,13 +22,7 @@ LAYA = Laya() #for parsing text input commands over lora
 SVLM = VLM(verbose=VERBOSE) #for describing images (maybe unnecessary)
 MESH = Mesh(mock=MOCK) #for lora connectivity
 YOLO = YoloDetector() #image detector on the pi hailo8 accelerator (mocked on cpu here)
-
-if MOCK:
-    from webcam import WebcamSource
-    IMG_SOURCE = WebcamSource()
-else:
-    from pi_jetson_interface import JetsonLink
-    IMG_SOURCE = JetsonLink(JETSON_URL)
+JLINK = JetsonLink(JETSON_URL)
 
 VLM_BUSY = threading.Lock()
 JOBS = queue.Queue()
@@ -83,7 +78,7 @@ def main():
             summary_due = False
 
         #YOLO
-        frame = IMG_SOURCE.get()
+        frame = JLINK.get()
         if frame is not None:
             labels = []
             for d in YOLO.detect(frame):
@@ -110,7 +105,7 @@ def main():
                     OUTBOX.put((sender_id, "no camera frame yet"))
             else:                                    # halt, resume, return to base, deviate, update
                 OUTBOX.put((sender_id, f"OK: {cmd} {params or ''}".strip()))
-                send_to_jetson(cmd, params)
+                JLINK.send(cmd, params)
 
         #MESH HEARTBEAT
         if t0 - last_beat > 45:

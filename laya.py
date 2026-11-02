@@ -15,11 +15,11 @@ COMMANDS = {
     "return to base": "return home to the starting point",
     "halt":           "stop and wait where you are",
     "resume":         "resume the original trajectory",
-    "update":         "replace the path with the provided waypoints",
-    "deviate":        "move off the path in the given direction",
+    "explore":        "move off the path in the given direction",
     "describe":       "describe what you see",
     "self destruct":  "self destruct",
     "shut down":      "shut down",
+    "go":             "go",
     "none":           "unrelated or unclear message",      # catch-all, so noise has somewhere to land
 }
 DIRECTIONS = ("north", "east", "south", "west")
@@ -28,16 +28,15 @@ SHORTCUTS = {"halt": "halt", "stop": "halt", "rtb": "return to base",
              "resume": "resume", "status": "status"}
 
 FOLLOWUPS = {
-    "deviate": [
+    "explore": [
         {"param": "direction", "options": DIRECTIONS,
          "question": "Which direction does the operator mean?", "min_conf": 0.5},
         {"param": "distance_m", "regex": r"(\d+(?:\.\d+)?)\s*(?:m|meters?|metres?)\b",
          "cast": float, "required": False},
     ],
-    "update": {"param": "waypoints", "regex": r"(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)",
-               "cast": lambda m: (float(m[0]), float(m[1])), "many": True},
+    "go": {"param": "waypoints", "regex": r"(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)",
+           "cast": lambda m: (float(m[0]), float(m[1])), "many": True},
 }
-
 
 class Laya:
     def __init__(self, model_dir=DEFAULT_DIR, threads=None):
