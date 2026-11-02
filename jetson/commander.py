@@ -245,6 +245,8 @@ class Commander:
                 self.log.warn(f'bad command message: {e}')
                 continue
             self.last_rx = time.monotonic()
+            if msg.get('cmd') != 'heartbeat':      # skip heartbeats so they don't flood the log
+                self.log.info(f'received: {msg.get("cmd")} {msg.get("params") or ""}')
             try:
                 out = self.handle_message(msg)
             except Exception as e:
