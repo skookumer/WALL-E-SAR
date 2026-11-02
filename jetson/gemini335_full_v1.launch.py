@@ -1,0 +1,24 @@
+import os
+import launch
+from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription, TimerAction
+from launch.conditions import IfCondition
+from launch.launch_description_sources import PythonLaunchDescriptionSource
+from launch.substitutions import LaunchConfiguration
+
+WS = os.environ.get('ISAAC_ROS_WS', '/workspaces/isaac_ros-dev')
+
+
+def generate_launch_description():
+    slam = IncludeLaunchDescription(PythonLaunchDescriptionSource(
+        os.path.join(WS, 'launch', 'gemini335_cuvslam.launch.py')))
+
+    nvblox = IncludeLaunchDescription(
+        PythonLaunchDescriptionSource(
+            os.path.join(WS, 'launch', 'gemini335_nvblox.launch.py')),
+        condition=IfCondition(LaunchConfiguration('nvblox')))
+
+    return launch.LaunchDescription([
+        DeclareLaunchArgument('nvblox', default_value='true'),
+        slam,
+        TimerAction(period=8.0, actions=[nvblox]),
+    ])
