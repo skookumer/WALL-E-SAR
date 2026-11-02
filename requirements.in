@@ -1,0 +1,9 @@
+onnxruntime
+numpy
+tokenizers
+opencv-python-headless; platform_machine == "aarch64"
+opencv-python; platform_machine != "aarch64"
+requests
+pyzmq
+meshtastic
+pypubsub
