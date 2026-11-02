@@ -1,27 +1,25 @@
 import argparse
 import json
 import math
+import re
 import struct
 import time
-import zmq
+
 import rclpy
-import re
-from rclpy.qos import qos_profile_sensor_data
+import zmq
 from geometry_msgs.msg import PoseStamped
-from nav_msgs.msg import Odometry
-from sensor_msgs.msg import CompressedImage
 from nav2_simple_commander.robot_navigator import BasicNavigator, TaskResult
+from nav_msgs.msg import Odometry
+from rclpy.qos import qos_profile_sensor_data
+from sensor_msgs.msg import CompressedImage
 
 FRAME_PORT = 5555          # PUB: frames out (the Pi's SUB connects here)
 CMD_PORT = 5556            # PULL: commands in (the Pi's PUSH connects here)
 IMAGE_TOPIC = '/camera/left_ir/image_raw/compressed'
 ODOM_TOPIC = '/visual_slam/tracking/odometry'
 IMG_MIN_PERIOD = 0.1       # s between forwarded frames (10 fps max)
-HEARTBEAT_TIMEOUT = None   # s of silence before stopping; None = off
-EXPLORE_STEP = 1.0         # m per exploration goal
-EXPLORE_OFFSETS = [0.0, 0.5, -0.5, 1.0, -1.0]   # sideways alternatives (m)
+HEARTBEAT_TIMEOUT = None   # s of silence before halting; None = off
 BOUND = 9.0                # m, stay inside the +/-10 m global costmap
-MAX_FAILS = 3
 # map frame: +x north, +y west
 DIRS = {'north': (1.0, 0.0), 'west': (0.0, 1.0),
         'south': (-1.0, 0.0), 'east': (0.0, -1.0)}
@@ -39,21 +37,33 @@ def make_pose(nav, x, y, yaw=0.0):
 
 
 class Commander:
+    """Two kinds of motion:
+
+    mission  the original path. Only 'go' and 'add' change it, and it remembers how far
+             the robot got (mission_idx), so 'resume' can carry on from there.
+    detour   a temporary run ('explore', 'return to base'). It never changes the mission
+             itself. A return trip does move mission_idx backwards as it retraces
+             waypoints, so 'resume' after a halt walks the path forward again in order.
+    """
+
     def __init__(self, ip='*', images=True):
         rclpy.init()
         self.nav = BasicNavigator()
         self.log = self.nav.get_logger()
-        self.state = 'idle'          # idle | waypoints | exploring
-        self.waypoints = []
-        self.wp_idx = 0
-        self.pose = None
-        self.explore_dir = None
-        self.fails = 0
+
+        self.state = 'idle'        # idle | mission | detour (what Nav2 is doing right now)
+        self.run_offset = 0        # mission index of the current mission run's first waypoint
+        self.back_from = None      # return trip only: mission_idx when the trip started
+        self.mission = []          # [(x, y), ...]
+        self.mission_idx = 0       # next mission waypoint not yet reached
+
+        self.pose = None           # (x, y, yaw) from odometry
+        self.base = None           # first pose seen = home
+        self.nav2_ready = False
         self.last_result = ''
+        self.last_rx = time.monotonic()
         self.last_img = 0.0
         self.warned_format = False
-        self.last_rx = time.monotonic()
-        self.nav2_ready = False
 
         ctx = zmq.Context.instance()
         self.pub = ctx.socket(zmq.PUB)
@@ -92,6 +102,9 @@ class Commander:
         yaw = math.atan2(2.0 * (q.w * q.z + q.x * q.y),
                          1.0 - 2.0 * (q.y * q.y + q.z * q.z))
         self.pose = (p.position.x, p.position.y, yaw)
+        if self.base is None:
+            self.base = self.pose
+            self.log.info(f'base set to ({p.position.x:.2f}, {p.position.y:.2f})')
 
     def on_image(self, msg):
         now = time.monotonic()
@@ -111,6 +124,7 @@ class Commander:
 
     # ---- motion ----
     def cancel(self):
+        """Stop whatever Nav2 is doing. The mission and its progress are kept."""
         if self.state != 'idle':
             self.nav.cancelTask()
             t0 = time.time()
@@ -118,12 +132,13 @@ class Commander:
                 time.sleep(0.02)
         self.state = 'idle'
 
-    def start_waypoints(self, pts):
+    def follow(self, pts, kind, offset=0, back_from=None):
+        """Cancel the current run and drive through pts. Returns an error string, or None."""
         if not self.check_nav2():
             return 'error: Nav2 not ready'
-        self.cancel()
         if not pts:
             return 'error: no waypoints'
+        self.cancel()
         prev = self.pose[:2] if self.pose else (0.0, 0.0)
         poses = []
         for x, y in pts:
@@ -131,71 +146,20 @@ class Commander:
             prev = (x, y)
         if not self.nav.followWaypoints(poses):
             return 'error: Nav2 rejected the waypoints (is it active?)'
-        self.waypoints = pts
-        self.wp_idx = 0
-        self.state = 'waypoints'
-        return f'following {len(pts)} waypoints'
+        self.state = kind
+        self.run_offset = offset
+        self.back_from = back_from
+        return None
 
-    def add_waypoint(self, pt):
-        remaining = self.waypoints[self.wp_idx:] if self.state == 'waypoints' else []
-        return self.start_waypoints(remaining + [pt])
+    def run_mission(self, idx):
+        err = self.follow(self.mission[idx:], 'mission', offset=idx)
+        return err or f'following mission, {len(self.mission) - idx} waypoints left'
 
-    def explore_step(self):
-        if self.pose is None:
-            self.state = 'idle'
-            self.last_result = 'explore: no pose yet'
-            return
-        x, y, _ = self.pose
-        dx, dy = DIRS[self.explore_dir]
-        lx, ly = -dy, dx
-        yaw = math.atan2(dy, dx)
-        start = make_pose(self.nav, x, y, yaw)
-        for off in EXPLORE_OFFSETS:
-            gx = x + EXPLORE_STEP * dx + off * lx
-            gy = y + EXPLORE_STEP * dy + off * ly
-            if abs(gx) > BOUND or abs(gy) > BOUND:
-                continue
-            goal = make_pose(self.nav, gx, gy, yaw)
-            path = self.nav.getPath(start, goal)
-            if path is not None and len(path.poses) > 0 and self.nav.goToPose(goal):
-                return
-        self.state = 'idle'
-        self.last_result = f'explore {self.explore_dir}: boundary or blocked'
-        self.log.info(self.last_result)
-
-    def tick(self):
-        if self.state == 'idle':
-            return
-        if not self.nav.isTaskComplete():
-            fb = self.nav.getFeedback()
-            if self.state == 'waypoints' and fb is not None:
-                self.wp_idx = fb.current_waypoint
-            return
-        res = self.nav.getResult()
-        if self.state == 'waypoints':
-            self.last_result = f'waypoints: {getattr(res, "name", res)}'
-            self.state = 'idle'
-            self.log.info(self.last_result)
-        elif self.state == 'exploring':
-            self.fails = 0 if res == TaskResult.SUCCEEDED else self.fails + 1
-            if self.fails >= MAX_FAILS:
-                self.state = 'idle'
-                self.last_result = f'explore {self.explore_dir}: stopped after {MAX_FAILS} failures'
-                self.log.info(self.last_result)
-            else:
-                self.explore_step()
-
-    # ---- commands ----
-    def status(self):
-        pose = 'unknown'
-        if self.pose:
-            x, y, yaw = self.pose
-            pose = f'({x:.2f}, {y:.2f}, {math.degrees(yaw):.0f}deg)'
-        remaining = self.waypoints[self.wp_idx:] if self.state == 'waypoints' else []
-        return (f'state={self.state} nav2={"up" if self.check_nav2() else "not ready"} '
-                f'pose={pose} remaining={remaining} '
-                f'explore={self.explore_dir if self.state == "exploring" else None} '
-                f'last={self.last_result!r}')
+    def path_home(self):
+        """Mission waypoints already reached, newest first, then the base."""
+        back = list(reversed(self.mission[:self.mission_idx]))
+        back.append(self.base[:2])
+        return back
 
     def boundary_goal(self, text):
         """Waypoint on the costmap boundary for e.g. 'north' or 'northeast'."""
@@ -211,21 +175,73 @@ class Commander:
                 y = BOUND * dy
         return (x, y)
 
+    def tick(self):
+        if self.state == 'idle':
+            return
+        returning = self.state == 'detour' and self.back_from is not None
+        if not self.nav.isTaskComplete():
+            fb = self.nav.getFeedback()
+            if fb is not None:
+                if self.state == 'mission':
+                    self.mission_idx = self.run_offset + fb.current_waypoint
+                elif returning:
+                    # heading for mission[back_from - 1 - j], so the next one going forward is back_from - j
+                    self.mission_idx = max(0, self.back_from - fb.current_waypoint)
+            return
+        res = self.nav.getResult()
+        if res == TaskResult.SUCCEEDED:
+            if self.state == 'mission':
+                self.mission_idx = len(self.mission)
+            elif returning:
+                self.mission_idx = 0
+        self.last_result = f'{self.state}: {getattr(res, "name", res)}'
+        self.state = 'idle'
+        self.log.info(self.last_result)
+
+    # ---- commands ----
+    def status(self):
+        pose = 'unknown'
+        if self.pose:
+            x, y, yaw = self.pose
+            pose = f'({x:.2f}, {y:.2f}, {math.degrees(yaw):.0f}deg)'
+        return (f'state={self.state} nav2={"up" if self.check_nav2() else "not ready"} '
+                f'pose={pose} mission_left={self.mission[self.mission_idx:]} '
+                f'last={self.last_result!r}')
+
     def handle_message(self, msg):
         cmd = str(msg.get('cmd', '')).lower()
         params = msg.get('params') or {}
         try:
-            if cmd == 'go':
-                return self.start_waypoints(
-                    [(float(p[0]), float(p[1])) for p in params['waypoints']])
-            if cmd == 'explore':
+            if cmd == 'go':                      # new mission, replaces the old one
+                pts = [(float(p[0]), float(p[1])) for p in params['waypoints']]
+                err = self.follow(pts, 'mission')
+                if err:
+                    return err
+                self.mission, self.mission_idx = pts, 0
+                return f'following {len(pts)} waypoints'
+            if cmd == 'add':                     # extend the mission
+                self.mission.append((float(params['x']), float(params['y'])))
+                if self.state == 'mission':
+                    return self.run_mission(self.mission_idx)
+                return f'added; {len(self.mission) - self.mission_idx} mission waypoints left'
+            if cmd == 'explore':                 # temporary boundary goal, mission untouched
                 if self.pose is None:
                     return 'error: no pose yet'
                 goal = self.boundary_goal(params.get('direction', params.get('dir')))
-                return self.start_waypoints([goal])
-            if cmd == 'stop':
+                return self.follow([goal], 'detour') or f'exploring toward {goal}'
+            if cmd == 'return to base':          # retrace reached waypoints, then base
+                if self.base is None:
+                    return 'error: no base pose yet'
+                path = self.path_home()
+                return (self.follow(path, 'detour', back_from=self.mission_idx)
+                        or f'returning to base via {len(path) - 1} waypoints')
+            if cmd in ('halt', 'stop'):          # stop in place, mission progress is kept
                 self.cancel()
-                return 'stopped'
+                return f'halted, {len(self.mission) - self.mission_idx} mission waypoints left'
+            if cmd == 'resume':                  # back to the original mission
+                if self.mission_idx >= len(self.mission):
+                    return 'error: no mission to resume'
+                return self.run_mission(self.mission_idx)
             if cmd == 'status':
                 return self.status()
             if cmd == 'heartbeat':
@@ -262,7 +278,7 @@ class Commander:
                 self.tick()
                 if (HEARTBEAT_TIMEOUT and self.state != 'idle'
                         and time.monotonic() - self.last_rx > HEARTBEAT_TIMEOUT):
-                    self.log.warn('link silent, stopping')
+                    self.log.warn('link silent, halting')
                     self.cancel()
         except KeyboardInterrupt:
             pass
