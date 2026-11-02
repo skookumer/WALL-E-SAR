@@ -22,7 +22,16 @@ COMMANDS = {
     "go":             "go",
     "none":           "unrelated or unclear message",      # catch-all, so noise has somewhere to land
 }
-DIRECTIONS = ("north", "east", "south", "west")
+DIRECTIONS = {
+    "north":     "straight north",
+    "northeast": "diagonally north and east",
+    "east":      "straight east",
+    "southeast": "diagonally south and east",
+    "south":     "straight south",
+    "southwest": "diagonally south and west",
+    "west":      "straight west",
+    "northwest": "diagonally north and west",
+}
 
 SHORTCUTS = {"halt": "halt", "stop": "halt", "rtb": "return to base",
              "resume": "resume", "status": "status"}

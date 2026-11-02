@@ -27,7 +27,7 @@ DIRS = {'north': (1.0, 0.0), 'west': (0.0, 1.0),
         'south': (-1.0, 0.0), 'east': (0.0, -1.0)}
 
 def boundary_goal(self, text):
-    """Waypoint on the costmap boundary for e.g. 'north' or 'north east'."""
+    """Waypoint on the costmap boundary for e.g. 'north' or 'northeast'."""
     dirs = set(re.findall(r'north|south|east|west', str(text).lower()))
     if not dirs or {'north', 'south'} <= dirs or {'east', 'west'} <= dirs:
         raise ValueError(f'bad direction {text!r}')
