@@ -7,6 +7,11 @@ from pi_jetson_interface import JetsonLink
 import onnxruntime as ort
 import itertools, queue, threading, time, os
 from datetime import datetime
+import io
+from PIL import Image
+
+def jpeg_size(data):
+    return Image.open(io.BytesIO(data)).size       # reads only the header
 
 MOCK = True
 JETSON_URL = "192.168.1.18"
@@ -17,51 +22,102 @@ VERBOSE = False
 AUTO_UPDATE = True
 UPDATE_TIME = 45
 SUMMARY_K = 5
+DETECT = {"person", "cup", "wine glass"}
+ALERT_PROMPT = "describe the object in the image and what is happening in its context"
+ALERT_MAX_CHARS = 128
+NOTIFY_COOLDOWN = 10
+ALERT_TTL = 5
 
 LAYA = Laya() #for parsing text input commands over lora
 SVLM = VLM(verbose=VERBOSE) #for describing images (maybe unnecessary)
 MESH = Mesh(mock=MOCK) #for lora connectivity
 YOLO = YoloDetector() #image detector on the pi hailo8 accelerator (mocked on cpu here)
-JLINK = JetsonLink(JETSON_URL)
+# JLINK = JetsonLink(JETSON_URL)
+from webcam import WebcamSource
+JLINK = WebcamSource()
 
-VLM_BUSY = threading.Lock()
+VLM_RUNNING = threading.Event()
 JOBS = queue.Queue()
 OUTBOX = queue.Queue()
+ALARMS = queue.Queue()
 SEQ = itertools.count()
 STOP = threading.Event()
+JETSON_OUT = queue.Queue(maxsize=100)
 MESH.start_console()
+
+def to_jetson(cmd, params):
+    try:
+        JETSON_OUT.put_nowait((cmd, params))
+    except queue.Full:
+        pass
 
 def VLM_worker():
     while not STOP.is_set():
         try:
-            kind, frame, prompt, dest = JOBS.get(timeout=0.5)
+            kind, frame, prompt, dest, stamp = JOBS.get(timeout=0.5)
         except queue.Empty:
             continue
+        VLM_RUNNING.set()
         try:
-            if kind == "observe":                    # automatic: store the caption, send nothing
-                SVLM.observe(frame, prompt)
-            elif kind == "look":                     # operator asked: answer them directly
+            if kind == "observe":
+                text = SVLM.observe(frame, prompt)
+                if text:
+                    to_jetson("vlm", {"kind": "observe", "prompt": prompt, "text": text, "stamp": stamp})
+            elif kind == "look":
                 text = SVLM.observe(frame, prompt)
                 OUTBOX.put((dest, f"SEE: {text}" if text else "SEE: vlm unavailable"))
-            elif kind == "summary":                  # scheduled (dest=None, broadcast) or requested
+                if text:
+                    to_jetson("vlm", {"kind": "look", "from": str(dest), "text": text, "stamp": stamp})
+            elif kind == "summary":
                 text = SVLM.summarize(last_k=SUMMARY_K)
                 if text:
                     OUTBOX.put((dest, f"SUM: {text}"))
+                    to_jetson("vlm", {"kind": "summary", "from": str(dest) if dest else None, "text": text})
+            elif kind == "alert":
+                try:
+                    text = SVLM.observe(frame, ALERT_PROMPT.format(label=prompt))
+                except Exception:
+                    text = None
+                text = text.strip()[:ALERT_MAX_CHARS] if text else None
+                ALARMS.put((dest, f"ALARM {prompt}: {text}" if text else f"ALARM: {prompt}"))
+                if text:
+                    to_jetson("vlm", {"kind": "alert", "prompt": prompt, "text": text, "stamp": stamp})
+            else:
+                print(f"[worker] unknown job kind {kind!r}")
         except Exception as e:
             print(f"[worker] job failed: {e}")
         finally:
-            VLM_BUSY.release()
+            VLM_RUNNING.clear()
 
 def sender():
     while not STOP.is_set():
         try:
-            dest, text = OUTBOX.get(timeout=0.5)
+            dest, text = ALARMS.get_nowait()
         except queue.Empty:
-            continue
-        MESH.send(text, dest) 
+            try:
+                dest, text = OUTBOX.get(timeout=0.1)
+            except queue.Empty:
+                continue
+        MESH.send(text, dest)
+
+def vlm_idle():
+    return JOBS.empty() and not VLM_RUNNING.is_set()
+
+def drop_queued_observe():
+    """An alarm fired: discard captions that haven't started. Everything else is returned
+    so it can be put back behind the alert."""
+    keep = []
+    while True:
+        try:
+            job = JOBS.get_nowait()
+        except queue.Empty:
+            return keep
+        if job[0] != "observe":
+            keep.append(job)
 
 def main():
     last_trigger, last_beat = {}, 0.0
+    pending = {}
     last_update, last_n = time.monotonic(), 0
     last_frame = None
     while not STOP.is_set():
@@ -72,23 +128,39 @@ def main():
         summary_due = AUTO_UPDATE and t0 - last_update > UPDATE_TIME
         if summary_due and SVLM.n_added == last_n:         # nothing new since the last one
             last_update, summary_due = t0, False           # check again after another UPDATE_TIME
-        if summary_due and VLM_BUSY.acquire(blocking=False):
-            JOBS.put(("summary", None, None, None))
+        if summary_due and vlm_idle():
+            JOBS.put(("summary", None, None, None, None))
             last_update, last_n = t0, SVLM.n_added
             summary_due = False
 
         #YOLO
         frame = JLINK.get()
+        new = []                                   # DETECT classes that just appeared in this frame
         if frame is not None:
-            labels = []
+            last_frame, last_stamp = frame, JLINK.last_stamp
+            labels, items = [], []
             for d in YOLO.detect(frame):
                 label = d["cls"]
                 if d["conf"] > YOLO_CONF:
+                    if label in DETECT and t0 - last_trigger.get(label, float("-inf")) > NOTIFY_COOLDOWN:
+                        new.append(label)
                     last_trigger[label] = t0
                     labels.append(label)
-            if not summary_due and VLM_BUSY.acquire(blocking=False):
-                prompt = f'{" ".join(labels)}'
-                JOBS.put(("observe", frame, prompt, None))
+                    items.append({"label": label, "conf": round(float(d["conf"]), 3),
+                                  "box": [round(float(a), 4) for a in d["box"]]})
+            if new:                                # alarm: clear waiting captions, alert goes first
+                keep = drop_queued_observe()
+                JOBS.put(("alert", bytes(frame), ", ".join(new), None, last_stamp))
+                for job in keep:
+                    JOBS.put(job)                  # queued look/summary jobs go after it
+            if items:
+                JLINK.send("detections", {"stamp": last_stamp, "items": items})
+
+        # caption for the latest frame, unless an alarm just fired or a summary is due
+        if frame is not None and not new and not summary_due and vlm_idle():
+            JOBS.put(("observe", frame, " ".join(labels), None, last_stamp))
+
+
 
         while (msg := MESH.recv(timeout=0)):
             sender_id, text = msg
@@ -100,12 +172,19 @@ def main():
                 OUTBOX.put((sender_id, "OK, running"))
             elif cmd == "describe":
                 if frame is not None:
-                    JOBS.put(("look", frame, "Describe this image in one short sentence.", sender_id))
+                    JOBS.put(("look", last_frame, "Describe this image in one short sentence.", sender_id, last_stamp))
                 else:
                     OUTBOX.put((sender_id, "no camera frame yet"))
             else:                                    # halt, resume, return to base, deviate, update
                 OUTBOX.put((sender_id, f"OK: {cmd} {params or ''}".strip()))
                 JLINK.send(cmd, params)
+
+        for _ in range(5):                     # a few per loop, since each send can block briefly
+            try:
+                cmd_, params_ = JETSON_OUT.get_nowait()
+            except queue.Empty:
+                break
+            JLINK.send(cmd_, params_)
 
         #MESH HEARTBEAT
         if t0 - last_beat > 45:

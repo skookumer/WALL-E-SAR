@@ -5,9 +5,8 @@ import time
 
 import cv2
 
-
 class WebcamSource:
-    def __init__(self, index=0, width=1280, height=720, max_hz=10, quality=80):
+    def __init__(self, index=0, width=1280, height=720, max_hz=10, quality=80, show_detections=False):
         self.cap = cv2.VideoCapture(index, cv2.CAP_V4L2)       # V4L2 is the Linux backend
         if not self.cap.isOpened():
             raise RuntimeError(f"could not open webcam {index}")
@@ -22,6 +21,7 @@ class WebcamSource:
         self._seen = None
         self._lock = threading.Lock()
         self._stop = threading.Event()
+        self.show_detections = show_detections
         threading.Thread(target=self._reader, daemon=True).start()
 
     def _reader(self):
@@ -46,3 +46,16 @@ class WebcamSource:
     def close(self):
         self._stop.set()
         self.cap.release()
+
+    def send(self, cmd, params=None):
+        params = params or {}
+        if cmd == "detections":
+            if self.show_detections:
+                print(f"[to jetson log] detections: {[i['label'] for i in params.get('items', [])]}")
+        elif cmd == "vlm":
+            print(f"[to jetson log] vlm_{params.get('kind')}: {params.get('text')}")
+        elif cmd == "describe":
+            print(f"[to jetson log] describe_request from {params.get('from')}")
+        else:
+            print(f"[to jetson] {cmd} {params}")      # real commands (halt, resume, ...)
+        return True
