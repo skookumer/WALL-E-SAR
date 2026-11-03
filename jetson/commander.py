@@ -4,22 +4,41 @@ import math
 import re
 import struct
 import time
+from collections import OrderedDict
+from pathlib import Path
 
+import numpy as np
 import rclpy
 import zmq
-from geometry_msgs.msg import PoseStamped
+from geometry_msgs.msg import PoseStamped, PoseWithCovarianceStamped
 from nav2_simple_commander.robot_navigator import BasicNavigator, TaskResult
 from nav_msgs.msg import Odometry
 from rclpy.qos import qos_profile_sensor_data
-from sensor_msgs.msg import CompressedImage
+from sensor_msgs.msg import CameraInfo, CompressedImage, Image
 
 FRAME_PORT = 5555          # PUB: frames out (the Pi's SUB connects here)
 CMD_PORT = 5556            # PULL: commands in (the Pi's PUSH connects here)
 IMAGE_TOPIC = '/camera/left_ir/image_raw/compressed'
 ODOM_TOPIC = '/visual_slam/tracking/odometry'
+COV_TOPIC = '/visual_slam/tracking/vo_pose_covariance'   # preferred covariance source
 IMG_MIN_PERIOD = 0.1       # s between forwarded frames (10 fps max)
 HEARTBEAT_TIMEOUT = None   # s of silence before halting; None = off
 BOUND = 9.0                # m, stay inside the +/-10 m global costmap
+MAP_LOG = Path(__file__).resolve().with_name('map_log.jsonl')   # one JSON object per line
+GATE_CHI2_2D = 9.21        # 99% gate for a 2-D Gaussian (squared Mahalanobis distance)
+DEPTH_TOPIC = '/camera/depth/image_raw'          # same topics nvblox uses
+DEPTH_INFO_TOPIC = '/camera/depth/camera_info'
+DEPTH_KEEP = 30            # recent depth frames kept for matching (~1 s)
+SENT_KEEP = 200            # recent frames sent to the Pi that detections may refer to
+POSE_KEEP = 100            # recent poses kept for matching
+STAMP_TOL = 0.05           # s, largest stamp gap between an IR frame and its depth frame
+POSE_TOL = 0.15            # s, same for the pose
+CENTER_HALF = 3            # depth = median over a (2n+1)x(2n+1) pixel window at the box centre
+LANDMARKS_FILE = Path(__file__).resolve().with_name('landmarks.json')
+LANDMARK_SIGMA = 0.10      # m, default uncertainty of a landmark's mapped position
+MATCH_RADIUS = 1.5         # m, match gate when there is no covariance to gate with
+OBS_RANGE_FRAC = 0.03      # depth noise along the line of sight, as a fraction of range
+OBS_LATERAL = 0.05         # m, sideways noise (box centre vs object centre, pixel error)
 # map frame: +x north, +y west
 DIRS = {'north': (1.0, 0.0), 'west': (0.0, 1.0),
         'south': (-1.0, 0.0), 'east': (0.0, -1.0)}
@@ -34,6 +53,14 @@ def make_pose(nav, x, y, yaw=0.0):
     p.pose.orientation.z = math.sin(yaw / 2.0)
     p.pose.orientation.w = math.cos(yaw / 2.0)
     return p
+
+
+def nearest(buf, t, tol):
+    """Value in buf (stamp -> value) whose stamp is closest to t, if within tol seconds."""
+    if not buf:
+        return None
+    k = min(buf, key=lambda s: abs(s - t))
+    return buf[k] if abs(k - t) <= tol else None
 
 
 class Commander:
@@ -59,6 +86,13 @@ class Commander:
 
         self.pose = None           # (x, y, yaw) from odometry
         self.base = None           # first pose seen = home
+        self.cov = None            # latest covariance: {'t', 'src', 'mean', 'matrix'}
+        self.depth = OrderedDict()      # header stamp -> (depth array, metres per unit)
+        self.sent = OrderedDict()       # stamp sent to the Pi -> the frame's header stamp
+        self.pose_hist = OrderedDict()  # header stamp -> (x, y, yaw)
+        self.dinfo = None               # (fx, cx, width) of the depth camera
+        self.warned_depth = False
+        self.log_f = open(MAP_LOG, 'a', buffering=1)    # line-buffered map log
         self.nav2_ready = False
         self.last_result = ''
         self.last_rx = time.monotonic()
@@ -75,11 +109,18 @@ class Commander:
         self.pull.bind(f'tcp://{ip}:{CMD_PORT}')
 
         self.nav.create_subscription(Odometry, ODOM_TOPIC, self.on_odom, 10)
+        self.nav.create_subscription(
+            PoseWithCovarianceStamped, COV_TOPIC, self.on_pose_cov, qos_profile_sensor_data)
+        self.nav.create_subscription(Image, DEPTH_TOPIC, self.on_depth, qos_profile_sensor_data)
+        self.nav.create_subscription(
+            CameraInfo, DEPTH_INFO_TOPIC, self.on_depth_info, qos_profile_sensor_data)
         if images:
             self.nav.create_subscription(
                 CompressedImage, IMAGE_TOPIC, self.on_image, qos_profile_sensor_data)
         self.log.info(f'commander ready on {ip}: frames {FRAME_PORT}, commands {CMD_PORT} '
                       '(not waiting for Nav2)')
+        self.landmarks = []
+        self.load_landmarks()
 
     # ---- Nav2 readiness (non-blocking) ----
     def check_nav2(self):
@@ -102,9 +143,148 @@ class Commander:
         yaw = math.atan2(2.0 * (q.w * q.z + q.x * q.y),
                          1.0 - 2.0 * (q.y * q.y + q.z * q.z))
         self.pose = (p.position.x, p.position.y, yaw)
+        self.store_cov('odom', p, msg.pose.covariance)    # fallback source
+        self.pose_hist[msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9] = self.pose
+        while len(self.pose_hist) > POSE_KEEP:
+            self.pose_hist.popitem(last=False)
         if self.base is None:
             self.base = self.pose
             self.log.info(f'base set to ({p.position.x:.2f}, {p.position.y:.2f})')
+
+    def on_pose_cov(self, msg):
+        self.store_cov('vo', msg.pose.pose, msg.pose.covariance)
+
+    def store_cov(self, src, pose, cov):
+        now = time.monotonic()
+        # the dedicated topic wins while it is live; odometry only fills in when it isn't
+        if src == 'odom' and self.cov and self.cov['src'] == 'vo' and now - self.cov['t'] < 1.0:
+            return
+        self.cov = {'t': now, 'src': src,
+                    'mean': (pose.position.x, pose.position.y),
+                    'matrix': np.array(cov, dtype=float).reshape(6, 6)}
+
+    def get_covariance(self, max_age=1.0):
+        """Latest position uncertainty, or None if there is none, it is older than
+        max_age seconds, or it is all zero (zero means 'no information', not 'certain').
+
+        Returns {'mean': (x, y), 'cov_xy': 2x2 array, 'var_yaw': float,
+                 'std_xy': (sx, sy), 'age': s, 'source': 'vo' | 'odom'}."""
+        c = self.cov
+        if c is None:
+            return None
+        age = time.monotonic() - c['t']
+        cov_xy = c['matrix'][:2, :2]
+        if age > max_age or not cov_xy.any():
+            return None
+        return {'mean': c['mean'], 'cov_xy': cov_xy, 'var_yaw': float(c['matrix'][5, 5]),
+                'std_xy': tuple(float(v) for v in np.sqrt(np.diag(cov_xy))),
+                'age': age, 'source': c['src']}
+
+    def infer(self, q, m_k, R_obs, cov, mu=None):
+        """Bayesian update for a sighting that was matched to a landmark. Pure computation:
+        nothing here changes the pose, the base, the mission or any transform.
+
+        q      where the detection put the object in the map frame (x, y)
+        m_k    where the landmark database says it is (x, y)
+        R_obs  2x2 observation noise in the map frame (range, sideways, heading, landmark)
+        cov    result of get_covariance()
+        mu     robot position when the frame was taken; defaults to the latest pose mean"""
+        if cov is None:
+            return {'covariance': None}
+        q, m_k = np.asarray(q, dtype=float), np.asarray(m_k, dtype=float)
+        try:
+            eps = 1e-9 * np.eye(2)
+            mu = np.array(cov['mean'] if mu is None else mu, dtype=float)
+            Sigma = cov['cov_xy'] + eps
+            R = np.asarray(R_obs, dtype=float).reshape(2, 2) + eps
+            S = Sigma + R                                  # spread of q if the landmark is really at m_k
+            d = q - m_k                                    # innovation
+            m2 = float(d @ np.linalg.solve(S, d))          # squared Mahalanobis distance
+            loglik = -0.5 * (m2 + np.linalg.slogdet(2 * np.pi * S)[1])
+            r_obs = mu + (m_k - q)                         # robot position implied by this sighting
+            Sinv, Rinv = np.linalg.inv(Sigma), np.linalg.inv(R)
+            post = np.linalg.inv(Sinv + Rinv)              # information-weighted fusion
+            fused = post @ (Sinv @ mu + Rinv @ r_obs)
+            return {'covariance': {'source': cov['source'], 'age': cov['age'],
+                                   'mean': mu.tolist(), 'cov_xy': Sigma.tolist(),
+                                   'var_yaw': cov['var_yaw']},
+                    'innovation': d.tolist(), 'mahalanobis2': m2,
+                    'log_likelihood': float(loglik), 'gated_out': m2 > GATE_CHI2_2D,
+                    'fused_mean': fused.tolist(), 'fused_cov': post.tolist()}
+        except np.linalg.LinAlgError:
+            return {'error': 'singular covariance'}
+
+    def log_observation(self, obj_id, q, m_k, R_obs, max_age=1.0):
+        """Run infer() for a sighting and append it to the map log. Returns the record."""
+        rec = {'t': time.time(), 'obj': obj_id, 'q': list(map(float, q)), 'm_k': list(map(float, m_k)),
+               'state': self.state, 'mission_idx': self.mission_idx, 'applied': False}
+        rec.update(self.infer(q, m_k, R_obs, self.get_covariance(max_age)))
+        self.write_log(rec)
+        return rec
+
+    # ---- landmarks ----
+    def load_landmarks(self):
+        """landmarks.json: {"landmarks": [{"id": "cup_1", "label": "cup", "x": 4.1, "y": 2.0,
+        "sigma": 0.1}, ...]}  (sigma optional)."""
+        try:
+            with open(LANDMARKS_FILE) as f:
+                data = json.load(f)
+            self.landmarks = [{'id': str(l['id']), 'label': str(l['label']).lower(),
+                               'xy': np.array([float(l['x']), float(l['y'])]),
+                               'sigma': float(l.get('sigma', LANDMARK_SIGMA))}
+                              for l in data['landmarks']]
+            self.log.info(f'loaded {len(self.landmarks)} landmarks from {LANDMARKS_FILE.name}')
+        except FileNotFoundError:
+            self.landmarks = []
+            self.log.info(f'no {LANDMARKS_FILE.name}: landmark matching is off')
+        except (KeyError, TypeError, ValueError) as e:
+            self.landmarks = []
+            self.log.warn(f'bad {LANDMARKS_FILE.name} ({e!r}): landmark matching is off')
+
+    def obs_noise(self, z, q, pose, var_yaw, sigma_k):
+        """2x2 map-frame noise of an object position measured at range z: depth noise along
+        the line of sight, sideways noise (pixel error plus heading error times range), and
+        the landmark's own mapped uncertainty."""
+        b = math.atan2(q[1] - pose[1], q[0] - pose[0])
+        a = np.array([math.cos(b), math.sin(b)])           # line of sight
+        p = np.array([-a[1], a[0]])                        # sideways
+        s_a = max(OBS_RANGE_FRAC * z, 0.02)
+        s_p2 = OBS_LATERAL ** 2 + z * z * var_yaw
+        return s_a ** 2 * np.outer(a, a) + s_p2 * np.outer(p, p) + sigma_k ** 2 * np.eye(2)
+
+    def match_landmark(self, label, meas, cov):
+        """Does this detection correspond to a landmark we expect? A landmark matches if it has
+        the same label and q falls inside its gate (Mahalanobis, or a plain radius when there
+        is no covariance). Only a unique match is tagged and only then does the Bayesian
+        update run. No match, or more than one, means no computation."""
+        q, z, pose = np.array(meas['q']), meas['distance'], meas['pose']
+        Sigma = cov['cov_xy'] + 1e-9 * np.eye(2) if cov else None
+        var_yaw = cov['var_yaw'] if cov else 0.0
+        cands = []
+        for lm in self.landmarks:
+            if lm['label'] != label.lower():
+                continue
+            R = self.obs_noise(z, q, pose, var_yaw, lm['sigma'])
+            d = q - lm['xy']
+            if Sigma is None:
+                m2, ok = float(d @ d), bool(np.hypot(*d) <= MATCH_RADIUS)
+            else:
+                try:
+                    m2 = float(d @ np.linalg.solve(Sigma + R, d))
+                except np.linalg.LinAlgError:
+                    continue
+                ok = m2 <= GATE_CHI2_2D
+            if ok:
+                cands.append((m2, lm, R))
+        if not cands:
+            return {'landmark': None}
+        cands.sort(key=lambda c: c[0])
+        if len(cands) > 1:                                  # can't tell which one it is: skip
+            return {'landmark': None, 'ambiguous': [c[1]['id'] for c in cands]}
+        m2, lm, R = cands[0]
+        out = {'landmark': lm['id'], 'm_k': lm['xy'].tolist()}
+        out.update(self.infer(q, lm['xy'], R, cov, mu=pose[:2]))
+        return out
 
     def on_image(self, msg):
         now = time.monotonic()
@@ -114,13 +294,91 @@ class Commander:
         if 'jpeg' not in msg.format.lower() and not self.warned_format:
             self.warned_format = True
             self.log.warn(f'image format is {msg.format!r}, the Pi expects JPEG')
-        t = msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
+        raw = msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
+        t = raw
         if abs(t - time.time()) > 3600.0:    # device clock, not wall time
             t = time.time()
         try:
             self.pub.send(struct.pack('<d', t) + bytes(msg.data), flags=zmq.NOBLOCK)
+            self.sent[t] = raw               # lets a detection for stamp t find its depth frame
+            while len(self.sent) > SENT_KEEP:
+                self.sent.popitem(last=False)
         except zmq.Again:
             pass
+
+    def on_depth(self, msg):
+        if msg.encoding == '16UC1':
+            arr, scale = np.frombuffer(bytes(msg.data), dtype=np.uint16), 0.001    # millimetres
+        elif msg.encoding == '32FC1':
+            arr, scale = np.frombuffer(bytes(msg.data), dtype=np.float32), 1.0     # metres
+        else:
+            if not self.warned_depth:
+                self.warned_depth = True
+                self.log.warn(f'unsupported depth encoding {msg.encoding!r}, no distances')
+            return
+        stamp = msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
+        self.depth[stamp] = (arr.reshape(msg.height, msg.width), scale)
+        while len(self.depth) > DEPTH_KEEP:
+            self.depth.popitem(last=False)
+
+    def on_depth_info(self, msg):
+        self.dinfo = (msg.k[0], msg.k[2], msg.width)       # fx, cx, image width
+
+    def measure(self, stamp, box):
+        """Distance to the object whose normalised box (x1, y1, x2, y2 in 0..1) was seen in
+        the frame sent to the Pi at `stamp`. Uses the median depth in a small window at the
+        box centre. Returns a dict with 'distance' (m) and, if possible, 'q' (map x, y), or
+        {'reason': ...} when it can't be measured. 'frame_stamp' is the camera header stamp of
+        the frame: the key that joins a log record to the image messages in the bag."""
+        raw = self.sent.get(stamp)
+        if raw is None:
+            return {'reason': 'frame expired'}
+        entry = nearest(self.depth, raw, STAMP_TOL)
+        if entry is None:
+            return {'frame_stamp': raw, 'reason': 'no depth frame'}
+        arr, scale = entry
+        h, w = arr.shape
+        u = int((box[0] + box[2]) / 2 * (w - 1))
+        v = int((box[1] + box[3]) / 2 * (h - 1))
+        win = arr[max(0, v - CENTER_HALF):v + CENTER_HALF + 1,
+                  max(0, u - CENTER_HALF):u + CENTER_HALF + 1].astype(float) * scale
+        win = win[np.isfinite(win) & (win > 0.0)]           # zero = no depth reading
+        if win.size == 0:
+            return {'frame_stamp': raw, 'reason': 'no depth at centre'}
+        z = float(np.median(win))
+        out = {'frame_stamp': raw, 'distance': z}
+        pose = nearest(self.pose_hist, raw, POSE_TOL)
+        out['pose_matched'] = pose is not None
+        pose = pose or self.pose                            # fall back to the latest pose
+        if self.dinfo and pose:
+            fx, cx, iw = self.dinfo
+            s = w / iw                                      # intrinsics are for the depth width
+            right = float((u - cx * s) * z / (fx * s))      # metres right of the optical axis
+            px, py, yaw = pose
+            f, l = z, -right                                # forward and left of the camera
+            out.update({'offset_right': right, 'pose': [px, py, yaw],
+                        'q': [px + f * math.cos(yaw) - l * math.sin(yaw),
+                              py + f * math.sin(yaw) + l * math.cos(yaw)]})
+        return out
+
+    def write_log(self, rec):
+        self.log_f.write(json.dumps(rec) + '\n')
+
+    def log_detections(self, params):
+        """One map-log line per detection sent by the Pi for a single frame."""
+        stamp = params['stamp']
+        cov = self.get_covariance(max_age=2.0)
+        for it in params['items']:
+            rec = {'t': time.time(), 'kind': 'detection', 'stamp': stamp,
+                   'label': it['label'], 'conf': it['conf'], 'box': it['box']}
+            meas = self.measure(stamp, it['box'])
+            rec.update(meas)
+            if cov:
+                rec['pose_std_xy'] = list(cov['std_xy'])
+                rec['var_yaw'] = cov['var_yaw']
+            if 'q' in meas and self.landmarks:
+                rec.update(self.match_landmark(it['label'], meas, cov))
+            self.write_log(rec)
 
     # ---- motion ----
     def cancel(self):
@@ -204,8 +462,10 @@ class Commander:
         if self.pose:
             x, y, yaw = self.pose
             pose = f'({x:.2f}, {y:.2f}, {math.degrees(yaw):.0f}deg)'
+        cov = self.get_covariance()
+        std = f'({cov["std_xy"][0]:.2f}, {cov["std_xy"][1]:.2f})m [{cov["source"]}]' if cov else 'n/a'
         return (f'state={self.state} nav2={"up" if self.check_nav2() else "not ready"} '
-                f'pose={pose} mission_left={self.mission[self.mission_idx:]} '
+                f'pose={pose} std_xy={std} mission_left={self.mission[self.mission_idx:]} '
                 f'last={self.last_result!r}')
 
     def handle_message(self, msg):
@@ -242,6 +502,15 @@ class Commander:
                 if self.mission_idx >= len(self.mission):
                     return 'error: no mission to resume'
                 return self.run_mission(self.mission_idx)
+            if cmd == 'detections':              # labels + boxes from the Pi, logged with depth
+                self.log_detections(params)
+                return ''
+            if cmd == 'describe':                # a description was requested on the Pi
+                self.write_log({'t': time.time(), 'kind': 'describe_request',
+                                'from': params.get('from'), 'stamp': params.get('stamp'),
+                                'frame_stamp': self.sent.get(params.get('stamp')),
+                                'pose': list(self.pose) if self.pose else None})
+                return 'describe request logged'
             if cmd == 'status':
                 return self.status()
             if cmd == 'heartbeat':
@@ -261,7 +530,7 @@ class Commander:
                 self.log.warn(f'bad command message: {e}')
                 continue
             self.last_rx = time.monotonic()
-            if msg.get('cmd') != 'heartbeat':      # skip heartbeats so they don't flood the log
+            if msg.get('cmd') not in ('heartbeat', 'detections'):   # too frequent to print
                 self.log.info(f'received: {msg.get("cmd")} {msg.get("params") or ""}')
             try:
                 out = self.handle_message(msg)
@@ -292,6 +561,10 @@ class Commander:
                 pass
             try:
                 self.nav.destroy_node()
+            except Exception:
+                pass
+            try:
+                self.log_f.close()
             except Exception:
                 pass
             rclpy.try_shutdown()
