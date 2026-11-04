@@ -1,6 +1,7 @@
 import argparse
 import json
 import math
+import os
 import re
 import struct
 import time
@@ -15,15 +16,26 @@ from nav2_simple_commander.robot_navigator import BasicNavigator, TaskResult
 from nav_msgs.msg import Odometry
 from rclpy.qos import qos_profile_sensor_data
 from sensor_msgs.msg import CameraInfo, CompressedImage, Image
+try:
+    from nvblox_msgs.srv import FilePath
+except ImportError:
+    FilePath = None
 
 FRAME_PORT = 5555          # PUB: frames out (the Pi's SUB connects here)
 CMD_PORT = 5556            # PULL: commands in (the Pi's PUSH connects here)
+REPLY_PORT = 5557          # PUB: answers to the Pi's get_/update_ requests (the Pi's SUB connects here)
 IMAGE_TOPIC = '/camera/left_ir/image_raw/compressed'
 ODOM_TOPIC = '/visual_slam/tracking/odometry'
 COV_TOPIC = '/visual_slam/tracking/vo_pose_covariance'   # preferred covariance source
 IMG_MIN_PERIOD = 0.1       # s between forwarded frames (10 fps max)
 HEARTBEAT_TIMEOUT = None   # s of silence before halting; None = off
 BOUND = 9.0                # m, stay inside the +/-10 m global costmap
+NVBLOX_NODE = '/nvblox_node'
+MESH_DIR = Path(__file__).resolve().with_name('meshes')    # saved meshes go here
+MESH_SAVE = {'save_ply': '.ply'}   # nvblox service -> file extension. Add 'save_map': '.nvblx' to keep the reloadable map too
+MESH_TIMEOUT = 30.0        # s to wait for nvblox to answer a save request
+AUTO_RETURN = True         # go back to the base when the last mission waypoint is reached
+ARRIVE_TOL = 0.3           # m, a leading waypoint this close to the robot counts as already reached
 MAP_LOG = Path(__file__).resolve().with_name('map_log.jsonl')   # one JSON object per line
 GATE_CHI2_2D = 9.21        # 99% gate for a 2-D Gaussian (squared Mahalanobis distance)
 DEPTH_TOPIC = '/camera/depth/image_raw'          # same topics nvblox uses
@@ -55,6 +67,22 @@ def make_pose(nav, x, y, yaw=0.0):
     return p
 
 
+def parse_landmarks(items):
+    """[{'id', 'label', 'x', 'y', 'sigma'?}, ...] -> internal landmark dicts. Raises on bad data."""
+    out, seen = [], set()
+    for l in items:
+        lm = {'id': str(l['id']), 'label': str(l['label']).lower(),
+              'xy': np.array([float(l['x']), float(l['y'])]),
+              'sigma': float(l.get('sigma', LANDMARK_SIGMA))}
+        if lm['id'] in seen:
+            raise ValueError(f"duplicate id {lm['id']!r}")
+        if not np.all(np.isfinite(lm['xy'])) or not math.isfinite(lm['sigma']) or lm['sigma'] < 0:
+            raise ValueError(f"bad numbers in landmark {lm['id']!r}")
+        seen.add(lm['id'])
+        out.append(lm)
+    return out
+
+
 def nearest(buf, t, tol):
     """Value in buf (stamp -> value) whose stamp is closest to t, if within tol seconds."""
     if not buf:
@@ -81,6 +109,7 @@ class Commander:
         self.state = 'idle'        # idle | mission | detour (what Nav2 is doing right now)
         self.run_offset = 0        # mission index of the current mission run's first waypoint
         self.back_from = None      # return trip only: mission_idx when the trip started
+        self.run_skip = 0          # leading waypoints of the current run that were already reached
         self.mission = []          # [(x, y), ...]
         self.mission_idx = 0       # next mission waypoint not yet reached
 
@@ -107,6 +136,9 @@ class Commander:
         self.pull = ctx.socket(zmq.PULL)
         self.pull.setsockopt(zmq.LINGER, 0)
         self.pull.bind(f'tcp://{ip}:{CMD_PORT}')
+        self.reply_pub = ctx.socket(zmq.PUB)
+        self.reply_pub.setsockopt(zmq.LINGER, 0)
+        self.reply_pub.bind(f'tcp://{ip}:{REPLY_PORT}')
 
         self.nav.create_subscription(Odometry, ODOM_TOPIC, self.on_odom, 10)
         self.nav.create_subscription(
@@ -121,6 +153,11 @@ class Commander:
                       '(not waiting for Nav2)')
         self.landmarks = []
         self.load_landmarks()
+        self.mesh_pending = []     # save requests nvblox hasn't answered yet
+        self.mesh_clients = {}
+        if FilePath is not None:
+            self.mesh_clients = {svc: self.nav.create_client(FilePath, f'{NVBLOX_NODE}/{svc}')
+                                 for svc in MESH_SAVE}
 
     # ---- Nav2 readiness (non-blocking) ----
     def check_nav2(self):
@@ -229,10 +266,7 @@ class Commander:
         try:
             with open(LANDMARKS_FILE) as f:
                 data = json.load(f)
-            self.landmarks = [{'id': str(l['id']), 'label': str(l['label']).lower(),
-                               'xy': np.array([float(l['x']), float(l['y'])]),
-                               'sigma': float(l.get('sigma', LANDMARK_SIGMA))}
-                              for l in data['landmarks']]
+            self.landmarks = parse_landmarks(data['landmarks'])
             self.log.info(f'loaded {len(self.landmarks)} landmarks from {LANDMARKS_FILE.name}')
         except FileNotFoundError:
             self.landmarks = []
@@ -240,6 +274,76 @@ class Commander:
         except (KeyError, TypeError, ValueError) as e:
             self.landmarks = []
             self.log.warn(f'bad {LANDMARKS_FILE.name} ({e!r}): landmark matching is off')
+
+    # ---- lists shared with the Pi (each returns the reply dict the Pi receives) ----
+    def reply(self, msg):
+        try:
+            self.reply_pub.send_json(msg, flags=zmq.NOBLOCK)
+        except zmq.Again:
+            pass
+
+    def landmark_dicts(self):
+        return [{'id': l['id'], 'label': l['label'], 'x': float(l['xy'][0]),
+                 'y': float(l['xy'][1]), 'sigma': l['sigma']} for l in self.landmarks]
+
+    def save_landmarks(self):
+        """Write the database back to landmarks.json so it survives a restart."""
+        try:
+            tmp = LANDMARKS_FILE.with_suffix('.json.tmp')
+            tmp.write_text(json.dumps({'landmarks': self.landmark_dicts()}, indent=1))
+            os.replace(tmp, LANDMARKS_FILE)
+            return True
+        except OSError as e:
+            self.log.warn(f'could not save {LANDMARKS_FILE.name}: {e!r}')
+            return False
+
+    def get_coordinates(self, req=None):
+        """The mission waypoints, and how far through them the robot is."""
+        return {'req': req, 'kind': 'coordinates', 'ok': True,
+                'waypoints': [list(p) for p in self.mission],
+                'next_idx': self.mission_idx, 'state': self.state}
+
+    def update_coordinates(self, coords, req=None):
+        """Replace the mission waypoints. A mission that is running restarts from the first
+        new waypoint; otherwise the list is only stored and 'resume' drives it."""
+        out = {'req': req, 'kind': 'coordinates'}
+        try:
+            pts = [(float(p[0]), float(p[1])) for p in coords]
+            if not all(math.isfinite(v) for p in pts for v in p):
+                raise ValueError('non-finite value')
+        except (TypeError, ValueError, IndexError) as e:
+            return {**out, 'ok': False, 'error': f'bad coordinates: {e}'}
+        if self.state == 'mission':
+            if pts:
+                err = self.follow(pts, 'mission')
+                if err:
+                    return {**out, 'ok': False, 'error': err}
+            else:
+                self.cancel()
+        elif self.state == 'detour':
+            self.back_from = None            # a return trip no longer matches the list
+        self.mission, self.mission_idx = pts, 0
+        self.write_log({'t': time.time(), 'kind': 'update_coordinates',
+                        'waypoints': [list(p) for p in pts]})
+        return {**out, 'ok': True, 'waypoints': [list(p) for p in pts],
+                'next_idx': 0, 'state': self.state}
+
+    def get_landmarks(self, req=None):
+        return {'req': req, 'kind': 'landmarks', 'ok': True, 'landmarks': self.landmark_dicts()}
+
+    def update_landmarks(self, items, req=None):
+        """Replace the whole landmark database and save it. An empty list switches the
+        commander to 'new object' mode."""
+        out = {'req': req, 'kind': 'landmarks'}
+        try:
+            lms = parse_landmarks(items)
+        except (KeyError, TypeError, ValueError) as e:
+            return {**out, 'ok': False, 'error': f'bad landmarks: {e!r}'}
+        self.landmarks = lms
+        saved = self.save_landmarks()
+        self.write_log({'t': time.time(), 'kind': 'update_landmarks',
+                        'landmarks': self.landmark_dicts(), 'saved': saved})
+        return {**out, 'ok': True, 'landmarks': self.landmark_dicts(), 'saved': saved}
 
     def obs_noise(self, z, q, pose, var_yaw, sigma_k):
         """2x2 map-frame noise of an object position measured at range z: depth noise along
@@ -251,6 +355,21 @@ class Commander:
         s_a = max(OBS_RANGE_FRAC * z, 0.02)
         s_p2 = OBS_LATERAL ** 2 + z * z * var_yaw
         return s_a ** 2 * np.outer(a, a) + s_p2 * np.outer(p, p) + sigma_k ** 2 * np.eye(2)
+
+    def new_object(self, meas, cov):
+        """Landmark database is empty: there is nothing to match against, so there is no
+        pose update. The detection is logged as a new object together with its position
+        distribution, N(q, Sigma + R): the robot's own uncertainty at the time of the frame
+        plus the measurement noise."""
+        out = {'landmark': None, 'new_object': True}
+        if cov is None:
+            out['object_cov'] = None
+            return out
+        q, z, pose = np.array(meas['q']), meas['distance'], meas['pose']
+        C = cov['cov_xy'] + self.obs_noise(z, q, pose, cov['var_yaw'], 0.0)
+        out.update({'object_mean': q.tolist(), 'object_cov': C.tolist(),
+                    'object_std': [float(v) for v in np.sqrt(np.diag(C))]})
+        return out
 
     def match_landmark(self, label, meas, cov):
         """Does this detection correspond to a landmark we expect? A landmark matches if it has
@@ -376,8 +495,11 @@ class Commander:
             if cov:
                 rec['pose_std_xy'] = list(cov['std_xy'])
                 rec['var_yaw'] = cov['var_yaw']
-            if 'q' in meas and self.landmarks:
-                rec.update(self.match_landmark(it['label'], meas, cov))
+            if 'q' in meas:
+                if self.landmarks:
+                    rec.update(self.match_landmark(it['label'], meas, cov))
+                else:
+                    rec.update(self.new_object(meas, cov))
             self.write_log(rec)
 
     # ---- motion ----
@@ -396,6 +518,14 @@ class Commander:
             return 'error: Nav2 not ready'
         if not pts:
             return 'error: no waypoints'
+        skip = 0                                     # drop leading goals the robot is already at
+        if self.pose:
+            while skip < len(pts) and math.hypot(pts[skip][0] - self.pose[0],
+                                                 pts[skip][1] - self.pose[1]) < ARRIVE_TOL:
+                skip += 1
+        if skip == len(pts):
+            return 'error: already there'
+        pts = pts[skip:]
         self.cancel()
         prev = self.pose[:2] if self.pose else (0.0, 0.0)
         poses = []
@@ -406,6 +536,7 @@ class Commander:
             return 'error: Nav2 rejected the waypoints (is it active?)'
         self.state = kind
         self.run_offset = offset
+        self.run_skip = skip
         self.back_from = back_from
         return None
 
@@ -418,6 +549,14 @@ class Commander:
         back = list(reversed(self.mission[:self.mission_idx]))
         back.append(self.base[:2])
         return back
+
+    def go_home(self):
+        """Retrace the reached waypoints, then the base. A detour: the mission is untouched."""
+        if self.base is None:
+            return 'error: no base pose yet'
+        path = self.path_home()
+        return (self.follow(path, 'detour', back_from=self.mission_idx)
+                or f'returning to base via {len(path) - 1} waypoints')
 
     def boundary_goal(self, text):
         """Waypoint on the costmap boundary for e.g. 'north' or 'northeast'."""
@@ -433,6 +572,55 @@ class Commander:
                 y = BOUND * dy
         return (x, y)
 
+    # ---- saving the nvblox mesh ----
+    def save_mesh(self, reason):
+        """Ask nvblox to write its mesh to MESH_DIR. Returns at once with a status string;
+        the answer is collected by check_mesh_saves(), so a slow or hung nvblox node can't
+        stall the commander's loop."""
+        if FilePath is None:
+            return 'error: nvblox_msgs not available, mesh not saved'
+        try:
+            MESH_DIR.mkdir(parents=True, exist_ok=True)
+        except OSError as e:
+            return f'error: cannot create {MESH_DIR}: {e!r}'
+        stem = MESH_DIR / time.strftime('%Y%m%d_%H%M%S')
+        sent = []
+        for svc, ext in MESH_SAVE.items():
+            cli = self.mesh_clients[svc]
+            if not cli.service_is_ready():
+                self.log.warn(f'{NVBLOX_NODE}/{svc} is not available')
+                continue
+            req = FilePath.Request()
+            req.file_path = f'{stem}{ext}'
+            self.mesh_pending.append({'svc': svc, 'path': req.file_path, 'reason': reason,
+                                      'fut': cli.call_async(req),
+                                      'deadline': time.monotonic() + MESH_TIMEOUT})
+            sent.append(req.file_path)
+        return f'saving mesh to {", ".join(sent)}' if sent else 'error: nvblox save service not available'
+
+    def check_mesh_saves(self):
+        """Collect answers to save requests. Called every loop pass; never blocks."""
+        for job in list(self.mesh_pending):
+            if job['fut'].done():
+                try:
+                    ok = bool(getattr(job['fut'].result(), 'success', True))
+                    err = None if ok else 'nvblox reported failure'
+                except Exception as e:
+                    ok, err = False, repr(e)
+            elif time.monotonic() > job['deadline']:
+                ok, err = False, f'no answer after {MESH_TIMEOUT:g}s (the file may still have been written)'
+                try:
+                    self.mesh_clients[job['svc']].remove_pending_request(job['fut'])
+                except Exception:
+                    pass
+            else:
+                continue
+            self.mesh_pending.remove(job)
+            (self.log.info if ok else self.log.warn)(
+                f"[mesh] {job['path']}: {'saved' if ok else err}")
+            self.write_log({'t': time.time(), 'kind': 'mesh_saved', 'reason': job['reason'],
+                            'path': job['path'], 'ok': ok, 'error': err})
+
     def tick(self):
         if self.state == 'idle':
             return
@@ -440,14 +628,17 @@ class Commander:
         if not self.nav.isTaskComplete():
             fb = self.nav.getFeedback()
             if fb is not None:
+                j = self.run_skip + fb.current_waypoint
                 if self.state == 'mission':
-                    self.mission_idx = self.run_offset + fb.current_waypoint
+                    self.mission_idx = self.run_offset + j
                 elif returning:
                     # heading for mission[back_from - 1 - j], so the next one going forward is back_from - j
-                    self.mission_idx = max(0, self.back_from - fb.current_waypoint)
+                    self.mission_idx = max(0, self.back_from - j)
             return
         res = self.nav.getResult()
-        if res == TaskResult.SUCCEEDED:
+        done = res == TaskResult.SUCCEEDED
+        mission_done = done and self.state == 'mission'
+        if done:
             if self.state == 'mission':
                 self.mission_idx = len(self.mission)
             elif returning:
@@ -455,6 +646,11 @@ class Commander:
         self.last_result = f'{self.state}: {getattr(res, "name", res)}'
         self.state = 'idle'
         self.log.info(self.last_result)
+        if mission_done and AUTO_RETURN:             # last waypoint reached: head home
+            self.log.info(f'[auto-return] {self.go_home()}')
+        # the journey is over when a return trip arrives, or the mission finished and no return trip started
+        if (done and returning) or (mission_done and self.state == 'idle'):
+            self.log.info(f'[journey end] {self.save_mesh("journey end")}')
 
     # ---- commands ----
     def status(self):
@@ -490,11 +686,7 @@ class Commander:
                 goal = self.boundary_goal(params.get('direction', params.get('dir')))
                 return self.follow([goal], 'detour') or f'exploring toward {goal}'
             if cmd == 'return to base':          # retrace reached waypoints, then base
-                if self.base is None:
-                    return 'error: no base pose yet'
-                path = self.path_home()
-                return (self.follow(path, 'detour', back_from=self.mission_idx)
-                        or f'returning to base via {len(path) - 1} waypoints')
+                return self.go_home()
             if cmd in ('halt', 'stop'):          # stop in place, mission progress is kept
                 self.cancel()
                 return f'halted, {len(self.mission) - self.mission_idx} mission waypoints left'
@@ -504,6 +696,28 @@ class Commander:
                 return self.run_mission(self.mission_idx)
             if cmd == 'detections':              # labels + boxes from the Pi, logged with depth
                 self.log_detections(params)
+                return ''
+            if cmd in ('get_coordinates', 'update_coordinates', 'get_landmarks', 'update_landmarks'):
+                req = params.get('req')
+                if cmd == 'get_coordinates':
+                    r = self.get_coordinates(req)
+                elif cmd == 'update_coordinates':
+                    r = self.update_coordinates(params.get('coords'), req)
+                elif cmd == 'get_landmarks':
+                    r = self.get_landmarks(req)
+                else:
+                    r = self.update_landmarks(params.get('landmarks'), req)
+                self.reply(r)
+                return f"{cmd}: {'ok' if r['ok'] else r['error']}"
+            if cmd == 'shut down':               # stop moving, save the mesh; the commander keeps running
+                self.cancel()
+                return self.save_mesh('shut down')
+            if cmd == 'vlm':                     # text the Pi's VLM produced (observe / look / summary)
+                self.write_log({'t': time.time(), 'kind': 'vlm_' + str(params.get('kind')),
+                                'from': params.get('from'), 'stamp': params.get('stamp'),
+                                'frame_stamp': self.sent.get(params.get('stamp')),
+                                'prompt': params.get('prompt'), 'text': params.get('text'),
+                                'pose': list(self.pose) if self.pose else None})
                 return ''
             if cmd == 'describe':                # a description was requested on the Pi
                 self.write_log({'t': time.time(), 'kind': 'describe_request',
@@ -545,6 +759,7 @@ class Commander:
                 self.poll_commands()
                 rclpy.spin_once(self.nav, timeout_sec=0.05)
                 self.tick()
+                self.check_mesh_saves()
                 if (HEARTBEAT_TIMEOUT and self.state != 'idle'
                         and time.monotonic() - self.last_rx > HEARTBEAT_TIMEOUT):
                     self.log.warn('link silent, halting')
