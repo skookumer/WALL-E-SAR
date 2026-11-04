@@ -26,6 +26,7 @@ DETECT = {"person", "cup", "wine glass"}
 ALERT_PROMPT = "describe the object in the image and what is happening in its context"
 ALERT_MAX_CHARS = 128
 NOTIFY_COOLDOWN = 10
+CAPTION_PERIOD = 10.0
 ALERT_TTL = 5
 
 LAYA = Laya() #for parsing text input commands over lora
@@ -118,6 +119,7 @@ def drop_queued_observe():
 def main():
     last_trigger, last_beat = {}, 0.0
     pending = {}
+    last_caption = float("-inf")
     last_update, last_n = time.monotonic(), 0
     last_frame = None
     while not STOP.is_set():
@@ -151,14 +153,17 @@ def main():
             if new:                                # alarm: clear waiting captions, alert goes first
                 keep = drop_queued_observe()
                 JOBS.put(("alert", bytes(frame), ", ".join(new), None, last_stamp))
+                last_caption = t0                  # the alert already describes this frame, so don't caption again straight away
                 for job in keep:
                     JOBS.put(job)                  # queued look/summary jobs go after it
             if items:
                 JLINK.send("detections", {"stamp": last_stamp, "items": items})
 
-        # caption for the latest frame, unless an alarm just fired or a summary is due
-        if frame is not None and not new and not summary_due and vlm_idle():
+        # caption for the latest frame, at most once per CAPTION_PERIOD, unless an alarm just fired or a summary is due
+        if (frame is not None and not new and not summary_due and vlm_idle()
+                and t0 - last_caption >= CAPTION_PERIOD):
             JOBS.put(("observe", frame, " ".join(labels), None, last_stamp))
+            last_caption = t0
 
 
 
